@@ -564,14 +564,17 @@ def compute_axis_scores(d):
     p = d["payout"]
     s += 6 if p <= 60 else (4 if p <= 75 else (2 if p <= 90 else 0))
     fcf = d["fcf_cov"]
-    if fcf is None:
+    if fcf is None or d["is_finance"]:
+        # 金融は営業CFに貸出・準備金の増減が入りFCF概念が無意味なため中立点
+        # （財務軸の金融中立扱いと揃える。2026-12-19追加）
         s += 2
     else:
         s += 4 if fcf >= 1.5 else (3 if fcf >= 1.0 else (1 if fcf >= 0.5 else 0))
     sustain = s
     # FCFカバレッジが弱い銘柄は持続性をキャップする（配当がフリーキャッシュフローで
     # 裏付けられていない銘柄は、他の指標が良くても高得点にしない。2026-11-07追加）
-    if fcf is not None:
+    # 金融はFCFが無意味なためキャップ免除（2026-12-19追加）
+    if fcf is not None and not d["is_finance"]:
         if fcf < 0.5:
             sustain = min(sustain, 12)
         elif fcf < 1.0:
@@ -1108,7 +1111,7 @@ def analyze(symbol, industry, forced=False):
 
     div_rate_for_fcf = eval_div if eval_div else (info.get("dividendRate") or info.get("trailingAnnualDividendRate") or (dy * price / 100 if dy > 0 else 0))
     fcf_cov = get_fcf_coverage(ticker, info, div_rate_for_fcf)
-    if fcf_cov is not None and fcf_cov < 0.5:
+    if fcf_cov is not None and fcf_cov < 0.5 and not is_finance:
         reasons.append("FCFカバレッジ低(" + str(fcf_cov) + "倍)")
     if eq_ratio is not None and not is_finance and eq_ratio < 20:
         reasons.append("自己資本" + str(eq_ratio) + "%(低)")
