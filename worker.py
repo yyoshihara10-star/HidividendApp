@@ -281,9 +281,21 @@ def check_dividend_history(ticker):
             return result
 
         annual, _fy_end_month = fiscal_year_series(divs)
-        annual = annual[annual > 0]
         # 進行中の期（期末日が未来）は中間配当しか入っておらず不完全なため除外
         annual = annual[annual.index <= pd.Timestamp.now()]
+        # 先頭期が10年カットオフで切れた部分年なら落とす（中間配当だけ／期末だけの
+        # 部分合計が trend_ratio や回復判定を甘くするため。2026-12-29追加）
+        if len(annual) > 0:
+            _fy_start = annual.index[0] - pd.DateOffset(years=1) + pd.Timedelta(days=1)
+            if cutoff > _fy_start:
+                annual = annual.iloc[1:]
+        # 無配年・欠落年を0として保持する（2026-12-29追加）。支払いのない年は
+        # 行が立たず、無配転落→復配で減配回数が数えられなかったため、期別系列を
+        # 連続年に reindex する。0の年は減配として数え、annual_list にも含める。
+        if len(annual) > 0:
+            _full_idx = pd.date_range(start=annual.index[0], end=annual.index[-1],
+                                      freq=pd.DateOffset(years=1))
+            annual = annual.reindex(_full_idx, fill_value=0.0)
 
         def _annual_data(a):
             return [[int(a.index[i].year), round(float(a.iloc[i]), 1)] for i in range(len(a))]
@@ -490,8 +502,11 @@ def get_equity_ratio(info, ticker):
                     asset_val = bs.loc[k].iloc[0]
                     break
 
-            if eq_val is not None and asset_val is not None and asset_val > 0:
-                return round(eq_val / asset_val * 100, 1)
+            # NaNはNoneに正規化する（NaN比較は全てFalseになり中立点のはずが
+            # 0点になるため。2026-12-29追加）
+            if eq_val is not None and asset_val is not None \
+                    and not pd.isna(eq_val) and not pd.isna(asset_val) and asset_val > 0:
+                return round(float(eq_val) / float(asset_val) * 100, 1)
     except:
         pass
 
@@ -555,7 +570,12 @@ def compute_axis_scores(d):
     # ---- 軸1: 配当持続性 ----
     s = 0.0
     cc = d["cut_count"]
-    s += 10 if cc == 0 else (6 if cc == 1 else 2)
+    if d["years_checked"] == 0:
+        s += 5  # 履歴不明は中立点（cut_count=0で満点にしない。2026-12-29追加）
+    elif d["years_checked"] < 2:
+        s += 7 if cc == 0 else 2  # 履歴1年は割り引く
+    else:
+        s += 10 if cc == 0 else (6 if cc == 1 else 2)
     if d["years_checked"] == 0:
         s += 2.5
     else:
@@ -1025,6 +1045,12 @@ def analyze(symbol, industry, forced=False):
             if not forced and dy < MIN_YIELD:
                 print("    reason: ordinary-base yield=" + str(dy))
                 return {"excluded": True, "reason": "利回り" + str(dy) + "%(普通配当ベース)<" + str(MIN_YIELD) + "%", "dy": dy}
+        elif _prev_fy and _prev_fy > 0 and div >= _prev_fy * 1.15 and _calm_now:
+            # 1.15倍以上は「普通+特別/記念」型（例: 因幡電機85+20=105円）を
+            # 拾うため備考のみ付ける。除外・評価変更はしない（本物の大幅増配も
+            # 含むため、内訳は一次資料で確認する前提。2026-12-29追加）
+            _spike_pct = round((div / _prev_fy - 1) * 100, 1)
+            reasons.append("今期配当に特別・記念配当の疑い(前期比+" + str(_spike_pct) + "%、要内訳確認)")
 
     # 今期配当チェック：今期予想（解決済み div）を前期の期別実績と比較する（2026-11-09修正）
     # 旧方式は暦年の年途中合計同士の比較で、中間配当の導入（全国保証7164）や
@@ -1117,9 +1143,9 @@ def analyze(symbol, industry, forced=False):
         reasons.append("自己資本" + str(eq_ratio) + "%(低)")
 
     de_raw  = info.get("debtToEquity")
-    de_ratio = round(de_raw / 100, 3) if de_raw is not None else None
+    de_ratio = round(de_raw / 100, 3) if de_raw is not None and not pd.isna(de_raw) else None
     roe_raw = info.get("returnOnEquity")
-    roe_pct = round(roe_raw * 100, 1) if roe_raw is not None else None
+    roe_pct = round(roe_raw * 100, 1) if roe_raw is not None and not pd.isna(roe_raw) else None
 
     sustain, finance_s, growth, return_s = compute_axis_scores({
         "cut_count": cut_count,
