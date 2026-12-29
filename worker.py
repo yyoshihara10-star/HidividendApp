@@ -232,19 +232,44 @@ def get_sector_targets(sector_df, col_map):
 
     return df
 
-def fiscal_year_series(divs):
+def official_fiscal_end_month(info):
+    """yfinance info から公式の決算期末月（1-12）を返す。取れなければ None。
+
+    lastFiscalYearEnd / nextFiscalYearEnd は epoch 秒（実測2026-12-29:
+    7164=2026-03-31、9983=2026-08-31、2153=2026-05-31、3176=2026-09-30）。
+    fiscalYearEnd は銘柄により epoch の場合があるため数値のときだけ使う。
+    """
+    if not info:
+        return None
+    for key in ("lastFiscalYearEnd", "nextFiscalYearEnd", "fiscalYearEnd"):
+        v = info.get(key)
+        if isinstance(v, (int, float)) and v > 0:
+            try:
+                return datetime.fromtimestamp(v, timezone.utc).month
+            except (OverflowError, OSError, ValueError):
+                continue
+    return None
+
+
+def fiscal_year_series(divs, fiscal_end_month=None):
     """配当Seriesを決算期（期別）単位に集計し (年次Series, 期末月) を返す。
 
     暦年集計だと中間配当の導入・廃止や支払時期の変更で金額が期をまたいで移動し、
     増配が減配に見える誤判定が起きる（例: 全国保証7164、2026-11-09に実証。
     期別では106→120円の増配なのに暦年合計では151→125円の減配に見えた）。
-    期末月は過去の支払合計が最大の月で推定する（期末配当が最大であることが多い）。
+    期末月は公式決算月（info の lastFiscalYearEnd 等）が取れればそれを優先し、
+    取れない場合のみ過去の支払合計が最大の月で推定する（2026-12-29）。
+    Yahooの配当日の月は権利確定月（期末月・中間期末月）と一致するため、
+    公式期末月をそのまま期の境界に使える（7164: 9月45円+3月75円=120円）。
     Yahooの配当額は株式分割調整済みであることを7164・8111で確認済み。
     """
     months_total = divs.groupby(divs.index.month).sum()
     if len(months_total) == 0:
         return divs.resample("YE").sum(), 12
-    end_month = int(months_total.idxmax())
+    if fiscal_end_month and 1 <= int(fiscal_end_month) <= 12:
+        end_month = int(fiscal_end_month)
+    else:
+        end_month = int(months_total.idxmax())
     fy_year = [d.year if d.month <= end_month else d.year + 1 for d in divs.index]
     s = pd.Series(divs.values, index=fy_year)
     annual = s.groupby(level=0).sum().sort_index()
@@ -253,7 +278,7 @@ def fiscal_year_series(divs):
     return annual, end_month
 
 
-def check_dividend_history(ticker):
+def check_dividend_history(ticker, info=None):
     """配当履歴を分析し dict で返す（全経路で同じキーを持つ）"""
     result = {
         "cut_count": 0,
@@ -280,10 +305,27 @@ def check_dividend_history(ticker):
         if len(divs) == 0:
             return result
 
-        annual, _fy_end_month = fiscal_year_series(divs)
-        annual = annual[annual > 0]
+        annual, _fy_end_month = fiscal_year_series(divs, official_fiscal_end_month(info))
         # 進行中の期（期末日が未来）は中間配当しか入っておらず不完全なため除外
         annual = annual[annual.index <= pd.Timestamp.now()]
+        # 先頭期が10年カットオフで切れた部分年なら落とす（中間配当だけ／期末だけの
+        # 部分合計が trend_ratio や回復判定を甘くするため。2026-12-29追加）
+        if len(annual) > 0:
+            _fy_start = annual.index[0] - pd.DateOffset(years=1) + pd.Timedelta(days=1)
+            if cutoff > _fy_start:
+                annual = annual.iloc[1:]
+        # 無配年・欠落年を0として保持する（2026-12-29追加）。支払いのない年は
+        # 行が立たず、無配転落→復配で減配回数が数えられなかったため、期別系列を
+        # 連続年に reindex する。0の年は減配として数え、annual_list にも含める。
+        if len(annual) > 0:
+            # 年で対応付ける（2月決算はうるう年で月末日が28/29日と変わり、
+            # 日付そのままでの reindex では一致せず0年が混入するため。2026-12-29）
+            _by_year = {d.year: v for d, v in annual.items()}
+            _years = range(annual.index[0].year, annual.index[-1].year + 1)
+            _full_idx = pd.to_datetime(
+                [str(y) + "-" + str(annual.index[0].month) + "-01" for y in _years]
+            ) + pd.offsets.MonthEnd(0)
+            annual = pd.Series([_by_year.get(y, 0.0) for y in _years], index=_full_idx)
 
         def _annual_data(a):
             return [[int(a.index[i].year), round(float(a.iloc[i]), 1)] for i in range(len(a))]
@@ -490,8 +532,11 @@ def get_equity_ratio(info, ticker):
                     asset_val = bs.loc[k].iloc[0]
                     break
 
-            if eq_val is not None and asset_val is not None and asset_val > 0:
-                return round(eq_val / asset_val * 100, 1)
+            # NaNはNoneに正規化する（NaN比較は全てFalseになり中立点のはずが
+            # 0点になるため。2026-12-29追加）
+            if eq_val is not None and asset_val is not None \
+                    and not pd.isna(eq_val) and not pd.isna(asset_val) and asset_val > 0:
+                return round(float(eq_val) / float(asset_val) * 100, 1)
     except:
         pass
 
@@ -555,7 +600,12 @@ def compute_axis_scores(d):
     # ---- 軸1: 配当持続性 ----
     s = 0.0
     cc = d["cut_count"]
-    s += 10 if cc == 0 else (6 if cc == 1 else 2)
+    if d["years_checked"] == 0:
+        s += 5  # 履歴不明は中立点（cut_count=0で満点にしない。2026-12-29追加）
+    elif d["years_checked"] < 2:
+        s += 7 if cc == 0 else 2  # 履歴1年は割り引く
+    else:
+        s += 10 if cc == 0 else (6 if cc == 1 else 2)
     if d["years_checked"] == 0:
         s += 2.5
     else:
@@ -950,7 +1000,11 @@ def analyze(symbol, industry, forced=False):
     # 年間配当を確定し、利回り・配当性向・FCFカバレッジをその配当額で統一計算する。
     div = None
     div_src = ""
-    if forced or dy >= MIN_YIELD - 0.5:
+    # 一次足切りは MIN_YIELD-1.0（2.0%）まで広げる（2026-12-29）。Yahoo値が
+    # 増配未反映等で過小な銘柄を日経確認前に落とさないため。対象増分は
+    # 利回り2.0-2.5%帯で全上場326銘柄（IRBANK 2026-12-02基準）、プライム・
+    # 時価総額条件通過分は概ね100銘柄前後、日経取得約1.2秒/銘柄で数分程度。
+    if forced or dy >= MIN_YIELD - 1.0:
         div, div_src = resolve_annual_dividend(info, ticker, code4)
         if div:
             dy = round(div / price * 100, 2)
@@ -973,7 +1027,7 @@ def analyze(symbol, industry, forced=False):
     if forced and dy < MIN_YIELD:
         reasons.append("利回り" + str(dy) + "%(低め)")
 
-    hist = check_dividend_history(ticker)
+    hist = check_dividend_history(ticker, info)
     cut_count            = hist["cut_count"]
     years_checked        = hist["years_checked"]
     is_increasing        = hist["is_increasing"]
@@ -1025,6 +1079,12 @@ def analyze(symbol, industry, forced=False):
             if not forced and dy < MIN_YIELD:
                 print("    reason: ordinary-base yield=" + str(dy))
                 return {"excluded": True, "reason": "利回り" + str(dy) + "%(普通配当ベース)<" + str(MIN_YIELD) + "%", "dy": dy}
+        elif _prev_fy and _prev_fy > 0 and div >= _prev_fy * 1.15 and _calm_now:
+            # 1.15倍以上は「普通+特別/記念」型（例: 因幡電機85+20=105円）を
+            # 拾うため備考のみ付ける。除外・評価変更はしない（本物の大幅増配も
+            # 含むため、内訳は一次資料で確認する前提。2026-12-29追加）
+            _spike_pct = round((div / _prev_fy - 1) * 100, 1)
+            reasons.append("今期配当に特別・記念配当の疑い(前期比+" + str(_spike_pct) + "%、要内訳確認)")
 
     # 今期配当チェック：今期予想（解決済み div）を前期の期別実績と比較する（2026-11-09修正）
     # 旧方式は暦年の年途中合計同士の比較で、中間配当の導入（全国保証7164）や
@@ -1117,9 +1177,9 @@ def analyze(symbol, industry, forced=False):
         reasons.append("自己資本" + str(eq_ratio) + "%(低)")
 
     de_raw  = info.get("debtToEquity")
-    de_ratio = round(de_raw / 100, 3) if de_raw is not None else None
+    de_ratio = round(de_raw / 100, 3) if de_raw is not None and not pd.isna(de_raw) else None
     roe_raw = info.get("returnOnEquity")
-    roe_pct = round(roe_raw * 100, 1) if roe_raw is not None else None
+    roe_pct = round(roe_raw * 100, 1) if roe_raw is not None and not pd.isna(roe_raw) else None
 
     sustain, finance_s, growth, return_s = compute_axis_scores({
         "cut_count": cut_count,
@@ -1235,11 +1295,14 @@ def main():
 
     jpx_df = df[df[col_map["market"]].astype(str).str.contains("プライム")].copy()
 
-    jpx_df[col_map["code"]] = (
-        jpx_df[col_map["code"]]
-        .astype(str).str.strip()
-        .str.extract(r"(\d{4})", expand=False)
-    )
+    _codes_raw = jpx_df[col_map["code"]].astype(str).str.strip()
+    jpx_df[col_map["code"]] = _codes_raw.str.extract(r"(\d{4})", expand=False)
+    # 英数字コード（130A型等）は DB の code INTEGER 制約で現行スキャン対象外。
+    # DB移行までは脱落を可視化するため件数と例をログに出す（2026-12-29）。
+    _dropped = _codes_raw[jpx_df[col_map["code"]].isna()]
+    if len(_dropped) > 0:
+        print("英数字コード等のためスキャン対象外: " + str(len(_dropped)) + "銘柄 例: "
+              + ", ".join(_dropped.head(10).tolist()))
     jpx_df = jpx_df.dropna(subset=[col_map["code"]])
     jpx_df[col_map["code"]] = jpx_df[col_map["code"]].astype(int)
 
